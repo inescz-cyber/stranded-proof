@@ -24,6 +24,18 @@ StrandedProof turns that trap into a checkable on-chain record:
    counter-evidence URL. Validators re-extract; if the figures no
    longer show the trap, the attestation is revoked on-chain.
 
+Identity binding (added after steward review): evidence only counts
+for the registered faucet and agent. Registration locks the hosts of
+both evidence URLs. A challenge whose counter-evidence host differs
+from the registered account host reverts before any extraction, so
+an account page for the same agent id on another network can never
+revoke an attestation. The extractor must also confirm identity:
+the pages must state the registered network name and agent id and
+belong to the registered faucet/limits host, reported as
+identity_match (0/1) in the strict_eq JSON. Without identity_match=1
+the verdict is unverifiable: verify_case does not attest and
+challenge_case does not revoke, whatever the figures say.
+
 Verdicts: stranded | not_stranded | unverifiable. No funds, no owner,
 no admin. Testnet only.
 """
@@ -48,6 +60,8 @@ class Case:
     agent_id: str
     limits_url: str
     account_url: str
+    limits_host: str
+    account_host: str
     claimed_balance_micro: u256
     claimed_settled_micro: u256
     claimed_gate_micro: u256
@@ -62,12 +76,18 @@ class Case:
     reasons: str
 
 
+def _host(url: str) -> str:
+    """Lowercase host of an https URL, without userinfo, port or
+    trailing dot. Deterministic string handling only."""
+    return url[8:].split("/")[0].split("@")[-1].split(":")[0].lower().rstrip(".")
+
+
 def _check_url(url: str) -> None:
     if not url.startswith("https://"):
         raise Exception("Evidence URLs must be https")
     if len(url) > MAX_URL:
         raise Exception("Evidence URL too long")
-    host = url[8:].split("/")[0].split("@")[-1].split(":")[0].lower()
+    host = _host(url)
     if host in ("localhost", "") or host.endswith(".local"):
         raise Exception("Evidence URL host not allowed")
     parts = host.split(".")
@@ -114,6 +134,8 @@ class StrandedProof(gl.contract.Contract):
             agent_id=agent_id,
             limits_url=limits_url,
             account_url=account_url,
+            limits_host=_host(limits_url),
+            account_host=_host(account_url),
             claimed_balance_micro=balance_micro,
             claimed_settled_micro=settled_micro,
             claimed_gate_micro=gate_micro,
@@ -129,8 +151,10 @@ class StrandedProof(gl.contract.Contract):
         )
         return case_id
 
-    def _extract(self, urls: list, agent_id: str) -> dict:
-        """Fetch evidence and extract the four figures as strict JSON."""
+    def _extract(self, urls: list, case: Case) -> dict:
+        """Fetch evidence and extract the four figures plus an identity
+        confirmation as strict JSON. Identity is fail-closed: a missing
+        or ambiguous identity statement yields identity_match 0."""
 
         def run() -> str:
             text = ""
@@ -139,8 +163,23 @@ class StrandedProof(gl.contract.Contract):
                 text += "Source " + str(i) + " (" + url + "):\n" + page[:4000] + "\n\n"
             task = (
                 "You extract figures about one agent account from evidence "
-                "pages. Agent id: " + agent_id + "\n\n" + text +
-                "\nExtract, in micro units (1 token = 1000000 micro), "
+                "pages, and confirm the evidence belongs to the registered "
+                "faucet and agent. Registered network name: "
+                + case.network_name + ". Registered agent id: "
+                + case.agent_id + ". Registered faucet limits host: "
+                + case.limits_host + ". Registered account host: "
+                + case.account_host + ".\n\n" + text +
+                "\nFirst decide identity_match. Set identity_match to 1 "
+                "only if the pages themselves state the registered "
+                "network name and the registered agent id, and the "
+                "faucet limits evidence belongs to the registered "
+                "faucet limits host. An account page for the same agent "
+                "id on a different network or a different faucet is "
+                "identity_match 0. If the network name, the agent id, or "
+                "the faucet identity is missing, different, or ambiguous, "
+                "identity_match is 0. Never infer identity from the "
+                "figures alone.\n"
+                "Extract, in micro units (1 token = 1000000 micro), "
                 "only figures the pages actually state for this agent or "
                 "its faucet: balance_micro (agent balance), "
                 "settled_micro (settled inference spend), gate_micro "
@@ -155,7 +194,8 @@ class StrandedProof(gl.contract.Contract):
                 "Set found to 1 if all four figures are stated that way; "
                 "otherwise found 0 and use 0 for missing figures. "
                 "Never guess. Respond with JSON only: "
-                '{"found": 0 or 1, "balance_micro": int, '
+                '{"found": 0 or 1, "identity_match": 0 or 1, '
+                '"balance_micro": int, '
                 '"settled_micro": int, "gate_micro": int, '
                 '"min_session_micro": int}'
             )
@@ -168,8 +208,8 @@ class StrandedProof(gl.contract.Contract):
         except Exception:
             raise Exception("Extractor returned invalid JSON")
         out = {}
-        for key in ("found", "balance_micro", "settled_micro",
-                    "gate_micro", "min_session_micro"):
+        for key in ("found", "identity_match", "balance_micro",
+                    "settled_micro", "gate_micro", "min_session_micro"):
             v = result.get(key, 0)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise Exception("Extractor returned invalid figure")
@@ -179,10 +219,14 @@ class StrandedProof(gl.contract.Contract):
             out[key] = v
         if out["found"] not in (0, 1):
             raise Exception("Extractor returned invalid found flag")
+        if out["identity_match"] not in (0, 1):
+            raise Exception("Extractor returned invalid identity flag")
         return out
 
     def _decide(self, f: dict) -> str:
-        if f["found"] == 0:
+        # Fail closed on identity: figures about another network, faucet
+        # or agent prove nothing about this case, in either direction.
+        if f["found"] == 0 or f["identity_match"] == 0:
             return "unverifiable"
         if (f["balance_micro"] > 0
                 and f["balance_micro"] < f["min_session_micro"]
@@ -197,7 +241,9 @@ class StrandedProof(gl.contract.Contract):
         case.found_min_session_micro = f["min_session_micro"]
         case.verdict = verdict
         case.reasons = (
-            "Verdict " + verdict + ". Balance micro " + str(f["balance_micro"])
+            "Verdict " + verdict + ". Identity match "
+            + str(f["identity_match"]) + ". Balance micro "
+            + str(f["balance_micro"])
             + ", settled micro " + str(f["settled_micro"])
             + ", gate micro " + str(f["gate_micro"])
             + ", cheapest session micro " + str(f["min_session_micro"]) + "."
@@ -210,7 +256,7 @@ class StrandedProof(gl.contract.Contract):
         case = self.cases[case_id]
         if case.status != "registered":
             raise Exception("Case is not awaiting verification")
-        f = self._extract([case.limits_url, case.account_url], case.agent_id)
+        f = self._extract([case.limits_url, case.account_url], case)
         verdict = self._decide(f)
         self._apply(case, f, verdict)
         if verdict == "stranded":
@@ -231,12 +277,27 @@ class StrandedProof(gl.contract.Contract):
         if gl.message.sender_address.as_hex == case.submitter:
             raise Exception("Submitter cannot challenge own case")
         _check_url(counter_url)
-        f = self._extract([case.limits_url, counter_url], case.agent_id)
+        # Identity binding, deterministic layer: counter-evidence must
+        # come from the registered account host. A page for the same
+        # agent id on another network reverts here, before any
+        # extraction, so it cannot revoke and leaves no state change.
+        if _host(counter_url) != case.account_host:
+            raise Exception(
+                "Counter-evidence host does not match registered "
+                "account host")
+        f = self._extract([case.limits_url, counter_url], case)
         verdict = self._decide(f)
         case.challenge_count += 1
         if verdict == "not_stranded":
+            # _decide only returns not_stranded with identity_match=1,
+            # so revocation always has confirmed identity.
             self._apply(case, f, verdict)
             case.status = "revoked"
+        else:
+            case.reasons = (
+                "Challenge did not revoke: verdict " + verdict
+                + ", identity match " + str(f["identity_match"])
+                + ". Attestation unchanged.")
         self.cases[case_id] = case
 
     @gl.public.view
@@ -251,6 +312,8 @@ class StrandedProof(gl.contract.Contract):
             "agent_id": c.agent_id,
             "limits_url": c.limits_url,
             "account_url": c.account_url,
+            "limits_host": c.limits_host,
+            "account_host": c.account_host,
             "claimed_balance_micro": c.claimed_balance_micro,
             "claimed_settled_micro": c.claimed_settled_micro,
             "claimed_gate_micro": c.claimed_gate_micro,

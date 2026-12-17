@@ -36,6 +36,30 @@ https://github.com/flop-labs/network/issues/3674
    challenge an attested case with counter-evidence. Validators
    re-extract; if the trap no longer holds, the attestation is
    `revoked` on-chain.
+
+### Identity binding
+
+Evidence only counts for the registered faucet and agent — this rule
+was added after steward review of the first submission, where a
+challenge with an account page for the same agent id on another
+network, showing a balance above the session minimum, could revoke
+an attestation while the agent stayed stranded on the registered
+network. Two layers now prevent that:
+
+- **Host lock (deterministic).** Registration stores `limits_host`
+  and `account_host` (visible in `get_case`). `challenge_case`
+  reverts before any extraction unless the counter-evidence host is
+  exactly the registered `account_host`. Foreign-network evidence
+  leaves no state change and cannot revoke.
+- **Identity confirmation (extractor, fail-closed).** The strict_eq
+  JSON carries `identity_match` (0/1). It is 1 only if the evidence
+  pages state the registered network name and agent id and the
+  faucet limits evidence belongs to the registered faucet host;
+  missing, different, or ambiguous identity is 0. Without
+  `identity_match=1` the verdict is `unverifiable`: `verify_case`
+  does not attest and `challenge_case` does not revoke, whatever the
+  figures say. Revocation requires `identity_match=1` and a
+  `not_stranded` verdict together.
 4. `get_case(id)`, `get_case_count()`, `is_stranded(id)` — views other
    contracts and faucet operators can read before granting an
    exception or top-up.
@@ -61,12 +85,17 @@ extracts the numbers, contract code decides.
 
 ## Tests
 
-13 direct-mode tests: register/views, stranded attests, funded
-rejected, missing figures unverifiable, zero balance not stranded,
-double verify reverts, challenge revokes when funded, challenge keeps
-attestation when still stranded, submitter cannot challenge own case,
-challenge of unverified reverts, bad/private URLs rejected, zero gate
-rejected, unknown case reverts.
+17 direct-mode tests: register/views (including locked evidence
+hosts), stranded attests, funded rejected, missing figures
+unverifiable, zero balance not stranded, double verify reverts,
+challenge revokes when funded, challenge keeps attestation when
+still stranded, submitter cannot challenge own case, challenge of
+unverified reverts, bad/private URLs rejected, zero gate rejected,
+unknown case reverts, plus the identity-binding set: challenge from
+another network's host cannot revoke (the steward case), same-host
+challenge with `identity_match=0` cannot revoke, same-host challenge
+with `identity_match=1` and funded figures revokes, and verify with
+`identity_match=0` is unverifiable.
 
 Run: `python -m pytest tests -q` with the GenLayer direct-mode
 harness (gltest).
@@ -75,5 +104,8 @@ harness (gltest).
 
 Attestation is only as fresh as its evidence; that is why challenge
 and revoke exist. Extraction depends on evidence pages stating the
-figures; pages that hide them yield `unverifiable`, never a guess.
-Testnet only.
+figures and the registered identity (network name, agent id, faucet
+host); pages that hide either yield `unverifiable`, never a guess.
+If an account page legitimately moves to a new host, that case can
+no longer be challenged from the new host — register a fresh case
+instead. Testnet only.

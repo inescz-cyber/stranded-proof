@@ -14,12 +14,14 @@ from tests.direct.conftest import to_hex
 CONTRACT = "contracts/StrandedProof.py"
 # Real trap figures (micro): balance 0.044416, settled 0, gate 0.425,
 # cheapest session 0.46.
-STRANDED = {"found": 1, "balance_micro": 44416, "settled_micro": 0,
-            "gate_micro": 425000, "min_session_micro": 460000}
-FUNDED = {"found": 1, "balance_micro": 2000000, "settled_micro": 500000,
-          "gate_micro": 425000, "min_session_micro": 460000}
-MISSING = {"found": 0, "balance_micro": 0, "settled_micro": 0,
-           "gate_micro": 0, "min_session_micro": 0}
+STRANDED = {"found": 1, "identity_match": 1, "balance_micro": 44416,
+            "settled_micro": 0, "gate_micro": 425000,
+            "min_session_micro": 460000}
+FUNDED = {"found": 1, "identity_match": 1, "balance_micro": 2000000,
+          "settled_micro": 500000, "gate_micro": 425000,
+          "min_session_micro": 460000}
+MISSING = {"found": 0, "identity_match": 0, "balance_micro": 0,
+           "settled_micro": 0, "gate_micro": 0, "min_session_micro": 0}
 
 
 def _register(vm, contract, sender):
@@ -45,6 +47,8 @@ def test_register_and_views(direct_vm, direct_deploy, direct_alice):
     assert c.get_case_count() == 1
     case = c.get_case(0)
     assert case["status"] == "registered"
+    assert case["limits_host"] == "faucet.example.com"
+    assert case["account_host"] == "explorer.example.com"
     assert case["submitter"] == to_hex(direct_alice)
     assert c.is_stranded(0) is False
 
@@ -176,3 +180,68 @@ def test_unknown_case_reverts(direct_vm, direct_deploy, direct_alice):
         c.verify_case(7)
     with direct_vm.expect_revert("Case does not exist"):
         c.get_case(7)
+
+
+def _attested(vm, deploy, alice):
+    c = deploy(CONTRACT)
+    _register(vm, c, alice)
+    _mock(vm, STRANDED)
+    vm.sender = alice
+    c.verify_case(0)
+    assert c.get_case(0)["status"] == "attested"
+    vm.clear_mocks()
+    return c
+
+
+def test_challenge_other_network_host_cannot_revoke(
+        direct_vm, direct_deploy, direct_alice, direct_bob):
+    # Steward case exactly: same agent id, account page on another
+    # network showing a balance above the session minimum.
+    c = _attested(direct_vm, direct_deploy, direct_alice)
+    _mock(direct_vm, FUNDED)
+    direct_vm.sender = direct_bob
+    with direct_vm.expect_revert("Counter-evidence host does not match"):
+        c.challenge_case(
+            0, "https://other-network.example.org/agent/5FHcExampleAgent")
+    case = c.get_case(0)
+    assert case["status"] == "attested"
+    assert case["challenge_count"] == 0
+    assert c.is_stranded(0) is True
+
+
+def test_challenge_same_host_identity_mismatch_cannot_revoke(
+        direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = _attested(direct_vm, direct_deploy, direct_alice)
+    _mock(direct_vm, {**FUNDED, "identity_match": 0})
+    direct_vm.sender = direct_bob
+    c.challenge_case(0, "https://explorer.example.com/agent/5FHcExampleAgent")
+    case = c.get_case(0)
+    assert case["status"] == "attested"
+    assert case["challenge_count"] == 1
+    assert c.is_stranded(0) is True
+
+
+def test_challenge_same_host_identity_match_funded_revokes(
+        direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = _attested(direct_vm, direct_deploy, direct_alice)
+    _mock(direct_vm, FUNDED)
+    direct_vm.sender = direct_bob
+    c.challenge_case(0, "https://explorer.example.com/agent/5FHcExampleAgent")
+    case = c.get_case(0)
+    assert case["status"] == "revoked"
+    assert case["challenge_count"] == 1
+    assert "Identity match 1" in case["reasons"]
+    assert c.is_stranded(0) is False
+
+
+def test_verify_identity_mismatch_unverifiable(
+        direct_vm, direct_deploy, direct_alice):
+    c = direct_deploy(CONTRACT)
+    _register(direct_vm, c, direct_alice)
+    _mock(direct_vm, {**STRANDED, "identity_match": 0})
+    direct_vm.sender = direct_alice
+    c.verify_case(0)
+    case = c.get_case(0)
+    assert case["status"] == "unverifiable"
+    assert case["verdict"] == "unverifiable"
+    assert c.is_stranded(0) is False
