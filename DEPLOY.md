@@ -25,3 +25,19 @@
   settled micro 0, gate micro 425000, cheapest session micro 460000."
   limits_host faucet.flop.network, account_host github.com.
 - Tests: 17 passed. Portal resubmit NOT yet submitted; preview pending user yes.
+
+## v3 URL-authority redeploy — 20 Dec 2026 (steward rejection fix)
+- Contract: 0x7d7A680eBfed33Af920ce52B9e297fb9BCd71707
+- Explorer: https://explorer-studio.genlayer.com/address/0x7d7A680eBfed33Af920ce52B9e297fb9BCd71707
+- Fix: host lock parses the URL authority before stripping userinfo or
+  ports and compares the normalized hostname; query/fragment/path text
+  can no longer shift the compared host. Registration guard hardened
+  the same way (localhost/IP/.local disguises, bracketed IP literals,
+  percent-encoded authorities, backslash URLs rejected).
+- Tests: 28 passed (17 pre-existing, 11 new spoof/normalization cases).
+- Case 0 read back: status attested, verdict stranded, identity match 1.
+  Figures micro: balance 44416, settled 0, gate 425000, cheapest
+  session 460000. limits_host faucet.flop.network, account_host
+  github.com.
+- Deploy/register/verify tx hashes for v3 were not captured in the
+  local record; the contract address above is the evidence anchor.

@@ -159,7 +159,23 @@ def test_bad_urls_rejected(direct_vm, direct_deploy, direct_alice):
     for bad in ("http://faucet.example.com/limits",
                 "https://localhost/limits",
                 "https://127.0.0.1/limits",
-                "https://10.0.0.5/limits"):
+                "https://10.0.0.5/limits",
+                # Query/fragment text must not disguise the real host:
+                # these fetch localhost / a private IP / a .local name
+                # while the old parser read the @-suffix as the host.
+                "https://localhost?x=@faucet.example.com",
+                "https://127.0.0.1?x=@faucet.example.com",
+                "https://nas.local#@faucet.example.com",
+                "https://[::1]/limits",
+                "https://127.1/limits",
+                "https://intranet/limits",
+                "https://?x=faucet.example.com",
+                "https:///limits",
+                "https://faucet.example.com:abc/limits",
+                "https://faucet.example.com:99999/limits",
+                "https://%66aucet.example.com/limits",
+                "https://evil.example.org\\@faucet.example.com",
+                "https://faucet..example.com/limits"):
         with direct_vm.expect_revert("Evidence URL"):
             c.register_case("Net", "agent", bad,
                             "https://explorer.example.com/a", 1, 0, 2, 3)
@@ -245,3 +261,81 @@ def test_verify_identity_mismatch_unverifiable(
     assert case["status"] == "unverifiable"
     assert case["verdict"] == "unverifiable"
     assert c.is_stranded(0) is False
+
+
+# --- Steward rejection (reviewed 19 Dec 2026): parse the URL
+# authority before stripping userinfo/ports, compare the normalized
+# hostname, never text that can include the query. ---
+
+SPOOFED_COUNTER_URLS = (
+    # Real host evil.example.org; registered host only in query.
+    "https://evil.example.org?x=@explorer.example.com",
+    "https://evil.example.org?next=https://explorer.example.com/agent/x",
+    # Real host evil.example.org; registered host only in fragment.
+    "https://evil.example.org#@explorer.example.com",
+    # Userinfo spoof: registered host is the userinfo, not the host.
+    "https://explorer.example.com@evil.example.org/agent/x",
+    "https://explorer.example.com:443@evil.example.org/agent/x",
+    # Subdomain / suffix spoofs of the registered host.
+    "https://explorer.example.com.evil.example.org/agent/x",
+    "https://fakeexplorer.example.com/agent/x",
+    "https://sub.explorer.example.com/agent/x",
+)
+
+
+def test_challenge_spoofed_host_cannot_revoke(
+        direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = _attested(direct_vm, direct_deploy, direct_alice)
+    _mock(direct_vm, FUNDED)
+    direct_vm.sender = direct_bob
+    for spoof in SPOOFED_COUNTER_URLS:
+        with direct_vm.expect_revert("Counter-evidence host does not match"):
+            c.challenge_case(0, spoof)
+    case = c.get_case(0)
+    assert case["status"] == "attested"
+    assert case["challenge_count"] == 0
+    assert c.is_stranded(0) is True
+
+
+@pytest.mark.parametrize("counter_url", (
+    "https://explorer.example.com/agent/5FHcExampleAgent",
+    # Same normalized hostname: case, trailing dot, port, userinfo.
+    "https://EXPLORER.EXAMPLE.COM/agent/5FHcExampleAgent",
+    "https://explorer.example.com./agent/5FHcExampleAgent",
+    "https://explorer.example.com:8443/agent/5FHcExampleAgent",
+    "https://someone@explorer.example.com/agent/5FHcExampleAgent",
+    # @ in path/query/fragment is not authority text and must not
+    # shift the compared hostname away from the real one.
+    "https://explorer.example.com/@evil.example.org",
+    "https://explorer.example.com/agent/x?next=@evil.example.org",
+    "https://explorer.example.com/agent/x#@evil.example.org",
+    "https://explorer.example.com?agent=5FHcExampleAgent",
+))
+def test_challenge_same_normalized_host_revokes(
+        direct_vm, direct_deploy, direct_alice, direct_bob, counter_url):
+    c = _attested(direct_vm, direct_deploy, direct_alice)
+    _mock(direct_vm, FUNDED)
+    # The shared web mock is case-sensitive; the uppercase-host
+    # variant needs its own pattern.
+    direct_vm.mock_web(r"(?i).*example\.com.*",
+                       {"status": 200, "body": "funded"})
+    direct_vm.sender = direct_bob
+    c.challenge_case(0, counter_url)
+    case = c.get_case(0)
+    assert case["status"] == "revoked"
+    assert case["challenge_count"] == 1
+
+
+def test_register_normalizes_hosts_from_authority(
+        direct_vm, direct_deploy, direct_alice):
+    c = direct_deploy(CONTRACT)
+    direct_vm.sender = direct_alice
+    c.register_case(
+        "FLOP testnet", "5FHcExampleAgent",
+        "https://someone@FAUCET.example.com.:8443/limits?x=@evil.example.org",
+        "https://explorer.example.com?agent=5FHcExampleAgent",
+        44416, 0, 425000, 460000,
+    )
+    case = c.get_case(0)
+    assert case["limits_host"] == "faucet.example.com"
+    assert case["account_host"] == "explorer.example.com"

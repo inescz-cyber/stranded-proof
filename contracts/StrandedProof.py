@@ -29,7 +29,10 @@ for the registered faucet and agent. Registration locks the hosts of
 both evidence URLs. A challenge whose counter-evidence host differs
 from the registered account host reverts before any extraction, so
 an account page for the same agent id on another network can never
-revoke an attestation. The extractor must also confirm identity:
+revoke an attestation. Hosts are compared as normalized hostnames
+parsed from the URL authority only, so userinfo, ports, query or
+fragment text cannot disguise a different host. The extractor must
+also confirm identity:
 the pages must state the registered network name and agent id and
 belong to the registered faucet/limits host, reported as
 identity_match (0/1) in the strict_eq JSON. Without identity_match=1
@@ -76,10 +79,36 @@ class Case:
     reasons: str
 
 
+def _authority(url: str) -> str:
+    """The URL authority: everything between scheme:// and the first
+    path, query or fragment delimiter. Query and fragment text must
+    never be read as part of the host, so the authority is cut before
+    userinfo or port handling (steward review, Dec 2026)."""
+    rest = url[8:]
+    end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < end:
+            end = idx
+    return rest[:end]
+
+
 def _host(url: str) -> str:
-    """Lowercase host of an https URL, without userinfo, port or
-    trailing dot. Deterministic string handling only."""
-    return url[8:].split("/")[0].split("@")[-1].split(":")[0].lower().rstrip(".")
+    """Normalized hostname of an https URL: authority first, then
+    userinfo (up to the last @ in the authority) and port stripped,
+    lowercased, trailing dot removed. Returns "" for a malformed
+    authority (empty, bracketed IP literal, bad port) so callers
+    fail closed. Deterministic string handling only."""
+    hostport = _authority(url).rsplit("@", 1)[-1]
+    if not hostport or "[" in hostport or "]" in hostport:
+        return ""
+    if ":" in hostport:
+        host, _, port = hostport.rpartition(":")
+        if port and (not port.isdigit() or int(port) > 65535):
+            return ""
+    else:
+        host = hostport
+    return host.lower().rstrip(".")
 
 
 def _check_url(url: str) -> None:
@@ -87,12 +116,30 @@ def _check_url(url: str) -> None:
         raise Exception("Evidence URLs must be https")
     if len(url) > MAX_URL:
         raise Exception("Evidence URL too long")
+    # Whitespace, control characters and backslashes are parsed
+    # inconsistently across fetchers (some treat \\ as /), so a URL
+    # containing them could fetch a different host than _host sees.
+    for ch in url:
+        if ord(ch) <= 32 or ord(ch) == 127 or ch == "\\":
+            raise Exception("Evidence URL contains illegal character")
+    authority = _authority(url)
+    # Percent-encoded authority text is decoded by some fetchers;
+    # reject it rather than guess which hostname will be fetched.
+    if not authority or "%" in authority:
+        raise Exception("Evidence URL host not allowed")
     host = _host(url)
     if host in ("localhost", "") or host.endswith(".local"):
         raise Exception("Evidence URL host not allowed")
     parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
+    # Public evidence lives on a dotted DNS name. This rejects IP
+    # literals in dotted, short and single-number forms, and bare
+    # intranet labels, alongside malformed empty/hyphen-edge labels.
+    if len(parts) < 2 or all(p.isdigit() for p in parts):
         raise Exception("Evidence URL host not allowed")
+    for label in parts:
+        if (not label or label.startswith("-") or label.endswith("-")
+                or not all(c.isalnum() or c == "-" for c in label)):
+            raise Exception("Evidence URL host not allowed")
 
 
 class StrandedProof(gl.contract.Contract):
